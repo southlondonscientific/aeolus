@@ -34,7 +34,7 @@ Token: https://app.airgradient.com/settings/place
 import json
 import os
 import warnings
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from importlib import resources
 from logging import getLogger
@@ -86,6 +86,12 @@ _MELT = [
 ]
 
 RESOLUTIONS = ("hourly", "raw")
+
+# /measures/raw serves at most a 2-day window per call.
+RAW_MAX_WINDOW = timedelta(days=2)
+
+# Status codes with which the API refuses a location the token cannot read.
+_REFUSED = (401, 403, 422)
 
 # Which measurand each current-reading field evidences, for site metadata.
 _FIELD_MEASURANDS = {
@@ -226,7 +232,13 @@ def _warn(message: str) -> None:
 
 def _current_records(include_private: bool) -> list[tuple[dict, bool]]:
     """(record, owned) pairs: public world list, then the token's place (which wins)."""
+    return _current_records_with_status(include_private)[0]
+
+
+def _current_records_with_status(include_private: bool) -> tuple[list[tuple[dict, bool]], bool]:
+    """As ``_current_records``, plus whether the token's place was listed."""
     by_id: dict[int, tuple[dict, bool]] = {}
+    place_ok = False
     try:
         for rec in _call_airgradient_api(WORLD_CURRENT_PATH) or []:
             by_id[rec.get("locationId")] = (rec, False)
@@ -243,9 +255,10 @@ def _current_records(include_private: bool) -> list[tuple[dict, bool]]:
             try:
                 for rec in _call_airgradient_api(PLACE_CURRENT_PATH, auth=True) or []:
                     by_id[rec.get("locationId")] = (rec, True)
+                place_ok = True
             except requests.RequestException as e:
                 _warn(f"Failed to fetch your AirGradient place's monitors: {_safe_error(e)}")
-    return [v for k, v in by_id.items() if k is not None]
+    return [v for k, v in by_id.items() if k is not None], place_ok
 
 
 def fetch_airgradient_metadata(
@@ -445,3 +458,127 @@ def create_airgradient_normaliser(resolution: str = "hourly"):
         return pipeline(long.reset_index(drop=True))
 
     return normalise
+
+
+# ============================================================================
+# DATA FETCHER
+# ============================================================================
+
+
+def _windows(start: datetime, end: datetime):
+    start, end = to_utc(start), to_utc(end)
+    while start < end:
+        stop = min(start + RAW_MAX_WINDOW, end)
+        yield start, stop
+        start = stop
+
+
+def _not_in_place(site: str) -> str:
+    return (
+        f"AirGradient only serves history for monitors in your token's place; "
+        f"skipping site {site}"
+    )
+
+
+def _site_records(site: str, start: datetime, end: datetime) -> list[dict] | None:
+    """Every /raw record for *site* in [start, end); None if the site was refused or failed."""
+    path = f"locations/{site}/measures/raw"
+    records: list[dict] = []
+    for a, b in _windows(start, end):
+        try:
+            params = {"from": _basic_iso(a), "to": _basic_iso(b)}
+            records.extend(_call_airgradient_api(path, params, auth=True) or [])
+        except requests.HTTPError as e:
+            status = getattr(e.response, "status_code", None)
+            if status == 404:  # "no data available" for this window
+                continue
+            if status in _REFUSED:
+                _warn(_not_in_place(site))
+            else:
+                _warn(f"Failed to fetch AirGradient history for site {site}: {_safe_error(e)}")
+            return None
+        except requests.RequestException as e:
+            _warn(f"Failed to fetch AirGradient history for site {site}: {_safe_error(e)}")
+            return None
+    return records
+
+
+def fetch_airgradient_data(
+    sites: list[str],
+    start_date: datetime,
+    end_date: datetime,
+    raw: bool = False,
+    resolution: str = "hourly",
+) -> pd.DataFrame:
+    """
+    Fetch history for AirGradient monitors in your token's place.
+
+    AirGradient serves history only to the place that owns a monitor, so this
+    needs ``AIRGRADIENT_TOKEN``; public monitors elsewhere give current
+    readings only (see ``aeolus.get_current``).
+
+    Data comes from ``/measures/raw`` (~3-minute records) in 2-day chunks: the
+    5-minute ``/past`` endpoint drops the gas channels.
+
+    Args:
+        sites: AirGradient location ids (``site_code`` from ``find_sites``).
+        start_date: Start of the range (inclusive).
+        end_date: End of the range (exclusive).
+        raw: Return the wide records (every field, Open Air Max gas channels
+            renamed, ``pm02_ch1``/``pm02_ch2``) instead of the normalised
+            long frame. For calibration and colocation work.
+        resolution: ``"hourly"`` (default, interval-start means) or ``"raw"``.
+
+    Returns:
+        pd.DataFrame: The adapter schema plus ``qa_code`` (or wide, if ``raw``).
+
+    Example:
+        >>> from datetime import datetime
+        >>> df = fetch_airgradient_data(["216915"], datetime(2026, 12, 1), datetime(2026, 12, 8))
+    """
+    normaliser = create_airgradient_normaliser(resolution)  # validates resolution
+
+    def empty() -> pd.DataFrame:
+        return pd.DataFrame(columns=["site_code", "timestamp"]) if raw else empty_data_frame(qa=True)
+
+    try:
+        _require_token()
+    except ValueError as e:
+        _warn(str(e))
+        return empty()
+
+    pairs, place_ok = _current_records_with_status(include_private=True)
+    known = {str(r["locationId"]): (r.get("model"), owned) for r, owned in pairs}
+
+    frames = []
+    warned_models: set[str] = set()
+    for site in (str(s) for s in sites):
+        model, owned = known.get(site, (None, None))
+        if place_ok and owned is False:
+            _warn(_not_in_place(site))
+            continue
+        if model and model.startswith("O-M-") and model not in VERIFIED_GAS_MODELS:
+            if model not in warned_models:
+                warned_models.add(model)
+                _warn(
+                    f"AirGradient gas fields are unverified for model {model}: no gas "
+                    f"measurands emitted; they are available unmapped with raw=True"
+                )
+        logger.info(f"Fetching AirGradient history for site {site}...")
+        records = _site_records(site, start_date, end_date)
+        if records is None:
+            continue
+        if not records:
+            logger.warning(f"No AirGradient data returned for site {site}")
+            continue
+        frames.append(_flatten_raw_records(records, site, model))
+
+    if not frames:
+        return empty()
+    wide = (
+        pd.concat(frames, ignore_index=True)
+        .drop_duplicates(["site_code", "timestamp"], keep="last")
+        .sort_values(["site_code", "timestamp"])
+        .reset_index(drop=True)
+    )
+    return wide if raw else normaliser(wide)

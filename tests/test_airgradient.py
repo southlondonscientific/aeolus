@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 import requests
 import responses
+from responses import matchers
 
 from aeolus.sources.airgradient import (
     AIRGRADIENT_API_BASE,
@@ -23,6 +24,7 @@ from aeolus.sources.airgradient import (
     _flatten_raw_records,
     _timezone_country,
     create_airgradient_normaliser,
+    fetch_airgradient_data,
     fetch_airgradient_metadata,
 )
 from aeolus.schema import finalise_data_frame
@@ -376,3 +378,139 @@ class TestAirGradientNormaliser:
         assert set(_rows(public, "PM2.5")["qa_tier"]) == {"lcs_factory_only"}
         assert set(_rows(public, "Temperature")["qa_tier"]) == {"unknown"}
         assert set(public["network"]) == {"AIRGRADIENT"}
+
+
+# ============================================================================
+# History
+# ============================================================================
+
+
+def _raw_url(site):
+    return f"{AIRGRADIENT_API_BASE}/locations/{site}/measures/raw"
+
+
+def _window(frm, to, token="test_token_123"):
+    return [matchers.query_param_matcher({"from": frm, "to": to, "token": token})]
+
+
+@pytest.fixture
+def owned_place(mock_world_response, mock_place_current_response, monkeypatch):
+    """Token set; world list + own place (216915, 216916) mocked."""
+    monkeypatch.setenv("AIRGRADIENT_TOKEN", "test_token_123")
+    responses.add(responses.GET, WORLD_URL, json=mock_world_response)
+    responses.add(responses.GET, PLACE_CURRENT_URL, json=mock_place_current_response)
+
+
+START, END = datetime(2026, 12, 1, tzinfo=UTC), datetime(2026, 12, 6, tzinfo=UTC)
+
+
+class TestFetchAirGradientData:
+    @responses.activate
+    def test_five_day_range_makes_three_chunk_calls(self, owned_place):
+        for frm, to, ts in [
+            ("20261201T000000Z", "20261203T000000Z", "2026-12-02T10:00:00.000Z"),
+            ("20261203T000000Z", "20261205T000000Z", "2026-12-04T10:00:00.000Z"),
+            ("20261205T000000Z", "20261206T000000Z", "2026-12-05T10:00:00.000Z"),
+        ]:
+            responses.add(responses.GET, _raw_url(216915), json=[_raw_record(ts)],
+                          match=_window(frm, to))
+
+        out = fetch_airgradient_data(["216915"], START, END)
+
+        raw_calls = [c for c in responses.calls if "/measures/raw" in c.request.url]
+        assert len(raw_calls) == 3
+        assert len(_rows(out, "NO2")) == 3
+
+    @responses.activate
+    def test_404_chunk_is_skipped_silently(self, owned_place):
+        responses.add(responses.GET, _raw_url(216915), json=[_raw_record("2026-12-02T10:00:00.000Z")],
+                      match=_window("20261201T000000Z", "20261203T000000Z"))
+        responses.add(responses.GET, _raw_url(216915), status=404,
+                      json={"message": "no data available"},
+                      match=_window("20261203T000000Z", "20261205T000000Z"))
+        responses.add(responses.GET, _raw_url(216915), json=[_raw_record("2026-12-05T10:00:00.000Z")],
+                      match=_window("20261205T000000Z", "20261206T000000Z"))
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = fetch_airgradient_data(["216915"], START, END)
+
+        assert len(_rows(out, "NO2")) == 2
+        assert not [w for w in caught if issubclass(w.category, AeolusDataWarning)]
+
+    @responses.activate
+    def test_public_site_not_in_place_warns_and_skips(self, owned_place):
+        responses.add(responses.GET, _raw_url(216915), json=[_raw_record("2026-12-02T10:00:00.000Z")])
+
+        with pytest.warns(AeolusDataWarning, match=r"token's place.*89"):
+            out = fetch_airgradient_data(["89", "216915"], START, END)
+
+        assert set(out["site_code"]) == {"216915"}
+        assert not [c for c in responses.calls if "/locations/89/" in c.request.url]
+
+    @responses.activate
+    def test_unknown_site_refused_by_api_warns_and_skips(self, owned_place):
+        responses.add(responses.GET, _raw_url(555), status=422,
+                      json={"errors": [{"msg": "Invalid value"}]})
+        responses.add(responses.GET, _raw_url(216915), json=[_raw_record("2026-12-02T10:00:00.000Z")])
+
+        with pytest.warns(AeolusDataWarning, match=r"token's place.*555"):
+            out = fetch_airgradient_data(["555", "216915"], START, END)
+
+        assert set(out["site_code"]) == {"216915"}
+        assert len([c for c in responses.calls if "/locations/555/" in c.request.url]) == 1
+
+    def test_missing_token_returns_empty_with_actionable_warning(self):
+        with pytest.warns(AeolusDataWarning, match="AIRGRADIENT_TOKEN"):
+            out = fetch_airgradient_data(["216915"], START, END)
+
+        assert out.empty
+        assert list(out.columns) == list(empty_data_frame(qa=True).columns)
+
+    @responses.activate
+    def test_raw_true_returns_wide_frame(self, owned_place):
+        # Both chunks return the boundary record: it must appear once
+        edge = _raw_record("2026-12-03T00:00:00.000Z")
+        responses.add(responses.GET, _raw_url(216915), json=[_raw_record("2026-12-02T10:00:00.000Z"), edge],
+                      match=_window("20261201T000000Z", "20261203T000000Z"))
+        responses.add(responses.GET, _raw_url(216915), json=[edge],
+                      match=_window("20261203T000000Z", "20261204T000000Z"))
+
+        wide = fetch_airgradient_data(["216915"], START, datetime(2026, 12, 4, tzinfo=UTC), raw=True)
+
+        assert {"no2WorkingElectrode", "pm02_ch2", "timestamp", "site_code"} <= set(wide.columns)
+        assert len(wide) == 2
+        assert not wide.duplicated(["site_code", "timestamp"]).any()
+
+    @responses.activate
+    def test_unverified_gas_model_warns_once(self, monkeypatch):
+        monkeypatch.setenv("AIRGRADIENT_TOKEN", "test_token_123")
+        others = [_world_record(n, f"X{n}", 51.4, -0.1, "Europe/London", "O-M-OTHER", placeId=33532)
+                  for n in (7, 8)]
+        responses.add(responses.GET, WORLD_URL, json=[])
+        responses.add(responses.GET, PLACE_CURRENT_URL, json=others)
+        for n in (7, 8):
+            responses.add(responses.GET, _raw_url(n), json=[_raw_record("2026-12-02T10:00:00.000Z")])
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = fetch_airgradient_data(["7", "8"], START, datetime(2026, 12, 2, tzinfo=UTC))
+
+        model_warnings = [w for w in caught if "O-M-OTHER" in str(w.message)]
+        assert len(model_warnings) == 1
+        assert "NO2" not in set(out["measurand"])
+
+    @responses.activate
+    def test_token_not_in_any_warning(self, mock_world_response, monkeypatch):
+        monkeypatch.setenv("AIRGRADIENT_TOKEN", "canary-XYZ")
+        responses.add(responses.GET, WORLD_URL, json=mock_world_response)
+        responses.add(responses.GET, PLACE_CURRENT_URL, status=500)
+        responses.add(responses.GET, _raw_url(216915), status=500)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = fetch_airgradient_data(["216915"], START, END)
+
+        assert out.empty
+        assert caught
+        assert all("canary-XYZ" not in str(w.message) for w in caught)
