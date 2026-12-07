@@ -29,6 +29,7 @@ source .venv/bin/activate
 - `BL_API_KEY` - Required for Breathe London data
 - `AIRQO_API_KEY` - Required for AirQo data
 - `PURPLEAIR_API_KEY` - Required for PurpleAir data
+- `AIRGRADIENT_TOKEN` - AirGradient history (own place only); discovery and current readings need none
 - `AIRNOW_API_KEY` - Required for EPA AirNow data
 - AURN, SAQN, and Sensor.Community do not require API keys
 
@@ -48,6 +49,7 @@ src/aeolus/
 │   ├── breathe_london.py # Breathe London network
 │   ├── airqo.py         # AirQo African network
 │   ├── purpleair.py     # PurpleAir global portal
+│   ├── airgradient.py   # AirGradient global portal (experimental)
 │   ├── sensor_community.py # Sensor.Community citizen science
 │   ├── airnow.py        # EPA AirNow US network
 │   ├── eea.py           # EEA European monitoring network
@@ -86,6 +88,7 @@ src/aeolus/
 |--------|---------|----------|
 | OPENAQ | Yes (`OPENAQ_API_KEY`) | Global (100+ countries) |
 | PURPLEAIR | Yes (`PURPLEAIR_API_KEY`) | Global low-cost sensors (30,000+) |
+| AIRGRADIENT | History only (`AIRGRADIENT_TOKEN`) | Global AirGradient monitors (~3,000 public); history for your own place only |
 
 ### Optional SDK Dependencies
 
@@ -218,6 +221,7 @@ Tests use `pytest` with `responses` for mocking HTTP calls. Test files mirror so
 - `tests/test_airqo.py` - AirQo tests
 - `tests/test_breathe_london.py` - Breathe London tests
 - `tests/test_purpleair.py` - PurpleAir tests
+- `tests/test_airgradient.py` - AirGradient tests
 - `tests/test_sensor_community.py` - Sensor.Community tests
 - `tests/test_airnow.py` - EPA AirNow tests
 

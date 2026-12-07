@@ -24,6 +24,7 @@ Aeolus distinguishes between two types of data source:
 | Network | [Sonitus](https://smartdublin.ie/) | Smart Dublin, Ireland | No |
 | Portal | [OpenAQ](https://openaq.org/) | Global (100+ countries) | Yes |
 | Portal | [PurpleAir](https://www.purpleair.com/) | Global low-cost sensors (30,000+) | Yes |
+| Portal | [AirGradient](https://www.airgradient.com/) | Global low-cost monitors (~3,000 public; history for your own only) | For history |
 
 ## Installation
 
@@ -334,6 +335,9 @@ PURPLEAIR_API_KEY=your_key_here
 
 # Required for EPA AirNow
 AIRNOW_API_KEY=your_key_here
+
+# Required for AirGradient history (your own place's monitors)
+AIRGRADIENT_TOKEN=your_token_here
 ```
 
 ### Using with dotenv

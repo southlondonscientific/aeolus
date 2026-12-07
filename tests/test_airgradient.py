@@ -6,8 +6,9 @@ current readings need AIRGRADIENT_TOKEN. HTTP is mocked with ``responses``;
 the live tests at the bottom are marked ``live``.
 """
 
+import os
 import warnings
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
@@ -38,6 +39,10 @@ PLACE_CURRENT_URL = f"{AIRGRADIENT_API_BASE}/locations/measures/current"
 LONDON_BBOX = (-0.5, 51.3, 0.3, 51.7)
 
 UTC = timezone.utc
+
+# Captured at import (conftest has loaded .env); the autouse fixture below then
+# hides it from every mocked test. Only the live tests put it back.
+_REAL_TOKEN = os.environ.get("AIRGRADIENT_TOKEN")
 
 
 @pytest.fixture(autouse=True)
@@ -626,3 +631,38 @@ class TestRegistration:
         assert set(out["backend"]) == {"AIRGRADIENT"}
         assert set(out["network"]) == {"AIRGRADIENT"}
         assert "NO2" in set(out["measurand"])
+
+
+# ============================================================================
+# Live (hits api.airgradient.com)
+# ============================================================================
+
+
+@pytest.mark.live
+class TestLive:
+    def test_world_endpoint_shape(self):
+        records = _call_airgradient_api("world/locations/measures/current")
+
+        assert len(records) > 0
+        assert {"locationId", "latitude", "timestamp"} <= set(records[0])
+
+    def test_raw_measure6_matches_current_no2(self, monkeypatch):
+        """The SLS field map says /raw measure6 is /current no2 (ppb)."""
+        if not _REAL_TOKEN:
+            pytest.skip("AIRGRADIENT_TOKEN not set")
+        monkeypatch.setenv("AIRGRADIENT_TOKEN", _REAL_TOKEN)
+
+        current = _call_airgradient_api("locations/216915/measures/current", auth=True)
+        if current.get("no2") is None:
+            pytest.skip("216915 reported no current no2")
+        ts = pd.Timestamp(current["timestamp"])
+        raw = _call_airgradient_api(
+            "locations/216915/measures/raw",
+            {"from": _basic_iso(ts - timedelta(minutes=10)),
+             "to": _basic_iso(ts + timedelta(minutes=10))},
+            auth=True,
+        )
+        same = [r for r in raw if pd.Timestamp(r["timestamp"]) == ts]
+        if not same:
+            pytest.skip("no /raw record with the current reading's timestamp")
+        assert same[0]["measure6"] == pytest.approx(current["no2"], rel=1e-6)

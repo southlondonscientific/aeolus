@@ -97,6 +97,15 @@ Global network of 30,000+ low-cost air quality sensors, popular with researchers
 - **API key**: Required
 - **Documentation**: [PurpleAir](../sources/purpleair.md)
 
+### AirGradient
+
+Open-source low-cost monitors; about 3,000 are public. Experimental.
+
+- **Coverage**: Global (~3,000 public monitors)
+- **Data quality**: `qa_tier = lcs_factory_only` (`qa_code` says which manufacturer transform: `corrected`, `uncorrected`, `manufacturer_conversion`; met rows unknown)
+- **API key**: None for discovery and current readings; `AIRGRADIENT_TOKEN` for history, which covers your own place only
+- **Documentation**: [AirGradient](../sources/airgradient.md)
+
 ## Networks
 
 Networks are discrete monitoring systems with a known, manageable set of sites.
@@ -168,6 +177,7 @@ Air quality and noise monitoring network in Dublin, Ireland. Measures NO2, SO2, 
 | EEA | Network | Europe | reference_full_qc / reference_provisional (Airbase unknown) | No | 2002+ (Airbase to 2012, verified archive from 2013) |
 | OpenAQ | Portal | Global | unknown (provider mix) | Yes | 2015+ |
 | PurpleAir | Portal | Global | lcs_factory_only / flagged (met rows unknown) | Yes | 2017+ |
+| AirGradient | Portal | Global | lcs_factory_only (met rows unknown) | Yes | Own place only |
 | Breathe London | Network | London | lcs_calibrated | Yes | 2019+ |
 | AirQo | Network | Africa | unknown (until wired) | Yes | 2020+ |
 | EPA AirNow | Network | N. America | reference_provisional | Yes | ~45 days |

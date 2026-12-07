@@ -36,6 +36,7 @@ Upgrading from 0.4? Read [Migrating to 0.5](guide/migrating-to-0.5.md) first.
 | AirQo | African cities | Yes |
 | EPA AirNow | US, Canada, Mexico (2,500+ stations) | Yes |
 | PurpleAir | Global (30,000+ sensors) | Yes |
+| AirGradient | Global (~3,000 public monitors) | For history |
 | Sensor.Community | Global citizen science (35,000+ sensors) | No |
 | Sonitus | Smart Dublin, Ireland | No |
 
