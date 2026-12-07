@@ -219,9 +219,10 @@ def _timezone_country(tz: str | None) -> str | None:
     return _tz_country_table().get(tz)
 
 
-def _site_measurands(rec: dict) -> list[str]:
+def _site_measurands(rec: dict, owned: bool) -> list[str]:
     found = [m for field, m in _FIELD_MEASURANDS.items() if rec.get(field) is not None]
-    if rec.get("model") in VERIFIED_GAS_MODELS:
+    # Gases come only from the place endpoints: a public monitor you don't own has none
+    if owned and rec.get("model") in VERIFIED_GAS_MODELS:
         found.append("NO2")
     return found
 
@@ -236,10 +237,11 @@ def _current_records(include_private: bool) -> list[tuple[dict, bool]]:
     return _current_records_with_status(include_private)[0]
 
 
-def _current_records_with_status(include_private: bool) -> tuple[list[tuple[dict, bool]], bool]:
-    """As ``_current_records``, plus whether the token's place was listed."""
+def _current_records_with_status(include_private: bool) -> tuple[list[tuple[dict, bool]], str]:
+    """As ``_current_records``, plus the place listing's outcome:
+    ``"ok"``, ``"rejected"`` (token refused), ``"failed"`` or ``"skipped"``."""
     by_id: dict[int, tuple[dict, bool]] = {}
-    place_ok = False
+    place = "skipped"
     try:
         for rec in _call_airgradient_api(WORLD_CURRENT_PATH) or []:
             by_id[rec.get("locationId")] = (rec, False)
@@ -256,10 +258,18 @@ def _current_records_with_status(include_private: bool) -> tuple[list[tuple[dict
             try:
                 for rec in _call_airgradient_api(PLACE_CURRENT_PATH, auth=True) or []:
                     by_id[rec.get("locationId")] = (rec, True)
-                place_ok = True
+                place = "ok"
+            except requests.HTTPError as e:
+                if getattr(e.response, "status_code", None) in (401, 403):
+                    place = "rejected"
+                    _warn(f"{TOKEN_ENV} was rejected by AirGradient; check or renew it at {TOKEN_URL}")
+                else:
+                    place = "failed"
+                    _warn(f"Failed to fetch your AirGradient place's monitors: {_safe_error(e)}")
             except requests.RequestException as e:
+                place = "failed"
                 _warn(f"Failed to fetch your AirGradient place's monitors: {_safe_error(e)}")
-    return [v for k, v in by_id.items() if k is not None], place_ok
+    return [v for k, v in by_id.items() if k is not None], place
 
 
 def fetch_airgradient_metadata(
@@ -301,7 +311,7 @@ def fetch_airgradient_metadata(
             "site_name": [r.get("publicLocationName") or r.get("locationName") for r, _ in pairs],
             "latitude": [r.get("latitude") for r, _ in pairs],
             "longitude": [r.get("longitude") for r, _ in pairs],
-            "measurands": [_site_measurands(r) for r, _ in pairs],
+            "measurands": [_site_measurands(r, owned) for r, owned in pairs],
             "model": [r.get("model") for r, _ in pairs],
             "firmware": [r.get("firmwareVersion") for r, _ in pairs],
             "timezone": [r.get("timezone") for r, _ in pairs],
@@ -484,10 +494,16 @@ def _not_in_place(site: str) -> str:
 
 
 def _site_records(site: str, start: datetime, end: datetime) -> list[dict] | None:
-    """Every /raw record for *site* in [start, end); None if the site was refused or failed."""
+    """Every /raw record for *site* in [start, end); None if the API refused the site.
+
+    A window that fails for another reason (5xx after retries, 429, timeout) is
+    skipped and the rest kept; one warning per site names how many failed.
+    """
     path = f"locations/{site}/measures/raw"
+    windows = list(_windows(start, end))
     records: list[dict] = []
-    for a, b in _windows(start, end):
+    failed: list[tuple[datetime, datetime, str]] = []
+    for a, b in windows:
         try:
             params = {"from": _basic_iso(a), "to": _basic_iso(b)}
             records.extend(_call_airgradient_api(path, params, auth=True) or [])
@@ -497,12 +513,16 @@ def _site_records(site: str, start: datetime, end: datetime) -> list[dict] | Non
                 continue
             if status in _REFUSED:
                 _warn(_not_in_place(site))
-            else:
-                _warn(f"Failed to fetch AirGradient history for site {site}: {_safe_error(e)}")
-            return None
+                return None
+            failed.append((a, b, _safe_error(e)))
         except requests.RequestException as e:
-            _warn(f"Failed to fetch AirGradient history for site {site}: {_safe_error(e)}")
-            return None
+            failed.append((a, b, _safe_error(e)))
+    if failed:
+        a, b, why = failed[0]
+        _warn(
+            f"AirGradient history for site {site} is incomplete: {len(failed)} of "
+            f"{len(windows)} 2-day windows failed (first {a:%Y-%m-%d}..{b:%Y-%m-%d}: {why})"
+        )
     return records
 
 
@@ -550,14 +570,16 @@ def fetch_airgradient_data(
         _warn(str(e))
         return empty()
 
-    pairs, place_ok = _current_records_with_status(include_private=True)
+    pairs, place = _current_records_with_status(include_private=True)
+    if place == "rejected":  # every /raw call would be refused too
+        return empty()
     known = {str(r["locationId"]): (r.get("model"), owned) for r, owned in pairs}
 
     frames = []
     warned_models: set[str] = set()
     for site in (str(s) for s in sites):
         model, owned = known.get(site, (None, None))
-        if place_ok and owned is False:
+        if place == "ok" and owned is False:
             _warn(_not_in_place(site))
             continue
         if model and model.startswith("O-M-") and model not in VERIFIED_GAS_MODELS:

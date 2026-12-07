@@ -220,17 +220,31 @@ class TestFetchAirGradientMetadata:
         assert set(gb["country_code"]) == {"GB"}
 
     @responses.activate
-    def test_measurands_include_no2_only_for_verified_model(self, mock_world_response):
+    def test_measurands_include_no2_only_for_verified_model(
+        self, mock_world_response, mock_place_current_response, monkeypatch
+    ):
+        monkeypatch.setenv("AIRGRADIENT_TOKEN", "test_token_123")
         responses.add(responses.GET, WORLD_URL, json=mock_world_response)
+        responses.add(responses.GET, PLACE_CURRENT_URL, json=mock_place_current_response)
 
-        with pytest.warns(AeolusDataWarning):
-            df = fetch_airgradient_metadata().set_index("site_code")
+        df = fetch_airgradient_metadata().set_index("site_code")
 
         assert "NO2" in df.loc["216915", "measurands"]
         assert "NO2" not in df.loc["1001", "measurands"]
         assert {"PM1", "PM2.5", "PM10", "CO2", "Temperature", "Humidity"} <= set(
             df.loc["1001", "measurands"]
         )
+
+    @responses.activate
+    def test_public_gas_monitor_not_owned_lists_no_no2(self, mock_world_response):
+        """The public list has no gas fields and history is refused: NO2 can't be fetched."""
+        responses.add(responses.GET, WORLD_URL, json=mock_world_response)
+
+        with pytest.warns(AeolusDataWarning):
+            df = fetch_airgradient_metadata().set_index("site_code")
+
+        assert not df.loc["216915", "owned"]
+        assert "NO2" not in df.loc["216915", "measurands"]
 
     @responses.activate
     def test_location_ids_filter(self, mock_world_response):
@@ -507,6 +521,40 @@ class TestFetchAirGradientData:
         model_warnings = [w for w in caught if "O-M-OTHER" in str(w.message)]
         assert len(model_warnings) == 1
         assert "NO2" not in set(out["measurand"])
+
+    @responses.activate
+    def test_failed_window_keeps_other_windows(self, owned_place):
+        responses.add(responses.GET, _raw_url(216915), json=[_raw_record("2026-12-02T10:00:00.000Z")],
+                      match=_window("20261201T000000Z", "20261203T000000Z"))
+        responses.add(responses.GET, _raw_url(216915), json=[_raw_record("2026-12-04T10:00:00.000Z")],
+                      match=_window("20261203T000000Z", "20261205T000000Z"))
+        responses.add(responses.GET, _raw_url(216915), status=503,
+                      match=_window("20261205T000000Z", "20261206T000000Z"))
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = fetch_airgradient_data(["216915"], START, END)
+
+        assert len(_rows(out, "NO2")) == 2
+        site_warnings = [w for w in caught if "216915" in str(w.message)]
+        assert len(site_warnings) == 1
+        assert "1 of 3" in str(site_warnings[0].message)
+
+    @responses.activate
+    def test_rejected_token_says_so_once(self, mock_world_response, monkeypatch):
+        monkeypatch.setenv("AIRGRADIENT_TOKEN", "expired")
+        responses.add(responses.GET, WORLD_URL, json=mock_world_response)
+        responses.add(responses.GET, PLACE_CURRENT_URL, status=401)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = fetch_airgradient_data(["216915", "216916"], START, END)
+
+        assert out.empty
+        messages = [str(w.message) for w in caught if issubclass(w.category, AeolusDataWarning)]
+        assert any("AIRGRADIENT_TOKEN was rejected" in m for m in messages)
+        assert not any("token's place" in m for m in messages)
+        assert not [c for c in responses.calls if "/measures/raw" in c.request.url]
 
     @responses.activate
     def test_token_not_in_any_warning(self, mock_world_response, monkeypatch):
