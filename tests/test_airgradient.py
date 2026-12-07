@@ -139,15 +139,32 @@ def mock_world_response():
     ]
 
 
+def _place_record(location_id, serial, lat, lon):
+    """Shape of /locations/measures/current as served live (2026-12-07): no timezone,
+    placeId or public name, no gas fields, and coordinates can be null."""
+    rec = _world_record(location_id, serial, lat, lon, None, "O-M-1PPSTON-CE",
+                        publicLocationName=None, placeId=None)
+    for k in ("heatindex", "publicPlaceName", "publicPlaceUrl", "publicContributorName", "offline"):
+        rec.pop(k)
+    rec.update({"pm02_corrected": 20.0, "serialno": serial, "locationType": "outdoor"})
+    return rec
+
+
 @pytest.fixture
 def mock_place_current_response():
-    common = {"no2": 14.2, "no2WorkingElectrode": 260.1, "no2AuxiliaryElectrode": 251.3,
-              "o3WorkingElectrode": 310.0, "o3AuxiliaryElectrode": 296.0, "placeId": 33532}
     return [
-        _world_record(216915, "SLS A", 51.47, -0.07, "Europe/London", "O-M-1PPSTON-CE", **common),
-        _world_record(216916, "SLS B", 51.47, -0.07, "Europe/London", "O-M-1PPSTON-CE",
-                      publicLocationName=None, **common),
+        _place_record(216915, "588c8135a058", 51.477, -0.053),
+        _place_record(216916, "588c81402118", None, None),
     ]
+
+
+@pytest.fixture
+def mock_location_current_216915():
+    """/locations/216915/measures/current: the only current endpoint with named gas fields."""
+    rec = _place_record(216915, "588c8135a058", 51.477, -0.053)
+    rec.update({"no2": 14.2, "no2WorkingElectrode": 260.1, "no2AuxiliaryElectrode": 251.3,
+                "o3WorkingElectrode": 310.0, "o3AuxiliaryElectrode": 296.0})
+    return rec
 
 
 # ============================================================================
@@ -182,7 +199,40 @@ class TestFetchAirGradientMetadata:
         owned = df.set_index("site_code")["owned"]
         assert owned["216915"] and owned["216916"]
         assert not owned["1001"]
-        assert df.set_index("site_code").loc["216916", "site_name"] == "SLS B"
+        assert df.set_index("site_code").loc["216916", "site_name"] == "588c81402118"
+
+    @responses.activate
+    def test_owned_site_takes_public_fields_and_passes_country_filter(
+        self, mock_world_response, mock_place_current_response, monkeypatch
+    ):
+        """The place endpoint has no timezone: a public own monitor borrows it from the
+        world list, and an own monitor whose country is unknown is kept by country=."""
+        monkeypatch.setenv("AIRGRADIENT_TOKEN", "test_token_123")
+        responses.add(responses.GET, WORLD_URL, json=mock_world_response)
+        responses.add(responses.GET, PLACE_CURRENT_URL, json=mock_place_current_response)
+
+        df = fetch_airgradient_metadata(country="GB").set_index("site_code")
+
+        assert {"1001", "216915", "216916"} <= set(df.index)
+        assert df.loc["216915", "timezone"] == "Europe/London"
+        assert df.loc["216915", "country_code"] == "GB"
+        assert df.loc["216915", "site_name"] == "SLS A"
+        assert df.loc["216915", "owned"]
+        assert pd.isna(df.loc["216916", "country_code"])
+        assert "89" not in df.index
+
+    @responses.activate
+    def test_owned_site_without_country_kept_for_any_country(
+        self, mock_world_response, mock_place_current_response, monkeypatch
+    ):
+        monkeypatch.setenv("AIRGRADIENT_TOKEN", "test_token_123")
+        responses.add(responses.GET, WORLD_URL, json=mock_world_response)
+        responses.add(responses.GET, PLACE_CURRENT_URL, json=mock_place_current_response)
+
+        df = fetch_airgradient_metadata(country="TH")
+
+        # 216915 is known to be GB and is dropped; 216916 has no location at all
+        assert set(df["site_code"]) == {"89", "216916"}
 
     @responses.activate
     def test_place_failure_keeps_world_rows(self, mock_world_response, monkeypatch):
@@ -590,12 +640,25 @@ class TestFetchAirGradientLatest:
         assert len(responses.calls) == 1
 
     @responses.activate
-    def test_owned_gas_site_includes_no2_from_place(self, owned_place):
+    def test_owned_gas_site_includes_no2_from_place(self, owned_place, mock_location_current_216915):
+        responses.add(responses.GET, f"{AIRGRADIENT_API_BASE}/locations/216915/measures/current",
+                      json=mock_location_current_216915)
+
         out = fetch_airgradient_latest(["216915"])
 
         no2 = _rows(out, "NO2")
         assert list(no2["value"]) == pytest.approx([14.2])
         assert set(no2["units"]) == {"ppb"}
+
+    @responses.activate
+    def test_owned_gas_site_falls_back_when_location_call_fails(self, owned_place):
+        responses.add(responses.GET, f"{AIRGRADIENT_API_BASE}/locations/216915/measures/current",
+                      status=500)
+
+        out = fetch_airgradient_latest(["216915"])
+
+        assert "PM2.5" in set(out["measurand"])
+        assert "NO2" not in set(out["measurand"])
 
     @responses.activate
     def test_private_site_without_token_warns(self, mock_world_response):

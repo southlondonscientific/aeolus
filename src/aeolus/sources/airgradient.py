@@ -257,7 +257,11 @@ def _current_records_with_status(include_private: bool) -> tuple[list[tuple[dict
         else:
             try:
                 for rec in _call_airgradient_api(PLACE_CURRENT_PATH, auth=True) or []:
-                    by_id[rec.get("locationId")] = (rec, True)
+                    # The place endpoint omits timezone, placeId and public names:
+                    # keep the public record's values where the place has none.
+                    public = by_id.get(rec.get("locationId"), ({}, False))[0]
+                    merged = {**public, **{k: v for k, v in rec.items() if v is not None}}
+                    by_id[rec.get("locationId")] = (merged, True)
                 place = "ok"
             except requests.HTTPError as e:
                 if getattr(e.response, "status_code", None) in (401, 403):
@@ -331,7 +335,10 @@ def fetch_airgradient_metadata(
             df["longitude"].between(min_lon, max_lon) & df["latitude"].between(min_lat, max_lat)
         ]
     if country is not None:
-        df = df[df["country_code"] == country.upper()]
+        # Your own monitors may carry no timezone (private, or no location set):
+        # keep those rather than silently dropping them.
+        unknown_own = df["owned"].astype(bool) & df["country_code"].isna()
+        df = df[(df["country_code"] == country.upper()) | unknown_own]
     return df.reset_index(drop=True)
 
 
@@ -620,7 +627,8 @@ def fetch_airgradient_latest(sites: list[str]) -> pd.DataFrame:
     your own place's monitors (including private ones, and with NO2 for the
     verified Open Air Max model) when ``AIRGRADIENT_TOKEN`` is set.
 
-    One call for the public list, plus one for the place when a token is set.
+    One call for the public list, one for the place when a token is set, and
+    one per owned Open Air Max (the only endpoint with gas fields).
     ``date_time`` is the reading's own timestamp, not an hour bin.
     """
     has_token = _get_api_token() is not None
@@ -628,6 +636,15 @@ def fetch_airgradient_latest(sites: list[str]) -> pd.DataFrame:
     by_id = {str(r["locationId"]): r for r, _owned in pairs}
 
     wanted = [str(s) for s in sites]
+    owned_ids = {str(r["locationId"]) for r, owned in pairs if owned}
+    for site in wanted:
+        # Only the per-location endpoint carries the named gas fields
+        if site in owned_ids and by_id[site].get("model") in VERIFIED_GAS_MODELS:
+            try:
+                detail = _call_airgradient_api(f"locations/{site}/measures/current", auth=True)
+                by_id[site] = {**by_id[site], **{k: v for k, v in (detail or {}).items() if v is not None}}
+            except requests.RequestException as e:
+                logger.warning(f"AirGradient gas readings unavailable for site {site}: {_safe_error(e)}")
     missing = [s for s in wanted if s not in by_id]
     if missing:
         hint = "" if has_token else f"; private monitors need {TOKEN_ENV}"
