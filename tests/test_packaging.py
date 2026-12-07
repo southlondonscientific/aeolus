@@ -30,6 +30,17 @@ class TestPackageDataFiles:
             "Check [tool.setuptools.package-data] in pyproject.toml."
         )
 
+    def test_tz_country_json_ships(self):
+        """AirGradient's country= filter reads this table (no zone.tab on Windows)."""
+        import json
+
+        table_file = _package_root() / "data" / "tz_country.json"
+        assert table_file.exists(), (
+            f"tz_country.json not found at {table_file}. "
+            "Check [tool.setuptools.package-data] in pyproject.toml."
+        )
+        assert json.loads(table_file.read_text())["Europe/London"] == "GB"
+
     def test_sos_mapping_json_is_valid(self):
         import json
 
@@ -106,6 +117,7 @@ class TestPackageCompleteness:
     def test_all_source_modules_importable(self):
         """All source modules should import without error."""
         from aeolus.sources import (
+            airgradient,
             airnow,
             airqo,
             breathe_london,

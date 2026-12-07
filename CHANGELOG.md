@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **AirGradient source (`AIRGRADIENT`, experimental portal).** Find any of the ~3,000 public AirGradient monitors and read their current values with no token; download hourly history for your own place's monitors with `AIRGRADIENT_TOKEN` (AirGradient serve no history for anyone else's). History comes from the ~3-minute `/raw` records in 2-day chunks; `fetch_airgradient_data(..., raw=True)` returns them wide, with the Open Air Max electrode voltages. Emits PM1/PM2.5/PM10 (PM2.5 from AirGradient's `pm02_corrected` where present), CO2, temperature, humidity and, for the `O-M-1PPSTON-CE` Open Air Max only, NO2 in ppb. O3 is not emitted until AirGradient ship a calibration. All rows are `qa_tier = lcs_factory_only`. `country=` filters by each monitor's timezone, via a shipped `data/tz_country.json` (`aeolus.sources.airgradient.rebuild_tz_country()` regenerates it).
+
 ### Fixed
 
 - **Sensor.Community history works again for past years.** The archive has moved earlier years into year folders and gzipped them (`/{YYYY}/{date}/{date}_{type}_sensor_{id}.csv.gz`); only the current year stays at the root. The fetcher only tried the root, and 404s were suppressed, so every fetch before the current year returned an empty frame without any warning. Both locations are now tried (likeliest first) and gzipped files are decompressed.

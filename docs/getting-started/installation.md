@@ -25,6 +25,8 @@ Some data sources and features require optional dependencies that are not instal
 | `progress` | `pip install aeolus-aq[progress]` | `tqdm` progress bars for bulk downloads |
 | `all` | `pip install aeolus-aq[all]` | All of the above (OpenAQ + PurpleAir + stats) |
 
+AirGradient needs no extra: it uses `requests`, which the core package already installs.
+
 Conda users: `conda install -c conda-forge aeolus_aq` installs the core package; then `pip install openaq purpleair-api statsmodels tqdm` for the optional sources and features. 0.5 alphas are pip-only; conda-forge carries the last 0.4 release until 0.5.0 final.
 
 ## Install from Source

@@ -90,6 +90,7 @@ nav:
       - AirQo: sources/airqo.md
       - EPA AirNow: sources/airnow.md
       - PurpleAir: sources/purpleair.md
+      - AirGradient: sources/airgradient.md
       - Sensor.Community: sources/sensor-community.md
       - Sonitus (Dublin): sources/sonitus.md
   - Coming from R/openair?: dev/openair_comparison.md

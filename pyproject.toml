@@ -97,6 +97,7 @@ aeolus = [
     "viz/fonts/*.ttf",
     "viz/fonts/OFL.txt",
     "data/qa_vocabularies/*.yaml",
+    "data/tz_country.json",
 ]
 
 [tool.pytest.ini_options]

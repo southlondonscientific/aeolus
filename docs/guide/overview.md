@@ -15,6 +15,7 @@ Aeolus is organised around two types of data sources:
 
 - OpenAQ (global data from 100+ countries)
 - PurpleAir (global low-cost sensors)
+- AirGradient (global low-cost monitors; current readings for public monitors, history for your own)
 
 ## The Unified API
 

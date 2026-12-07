@@ -7,11 +7,11 @@ from aeolus.qa import INSTRUMENT_CLASSES, QA_MODELS, QA_TIERS, RATIFICATION_STAG
 
 CODES = {
     "AURN", "LAQN", "AQE", "SAQN", "WAQN", "NI", "BREATHE_LONDON", "LMAM", "AIRQO",
-    "PURPLEAIR", "SENSOR_COMMUNITY", "AIRNOW", "EEA", "SONITUS", "OPENAQ",
+    "PURPLEAIR", "SENSOR_COMMUNITY", "AIRNOW", "EEA", "SONITUS", "OPENAQ", "AIRGRADIENT",
 }
 
 
-def test_the_fifteen_networks_load():
+def test_the_sixteen_networks_load():
     assert {spec.code for spec in list_network_specs()} == CODES
 
 

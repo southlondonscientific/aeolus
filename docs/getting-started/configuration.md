@@ -12,6 +12,7 @@ export PURPLEAIR_API_KEY=your_purpleair_key_here
 export BL_API_KEY=your_breathe_london_key_here
 export AIRQO_API_KEY=your_airqo_token_here
 export AIRNOW_API_KEY=your_airnow_key_here
+export AIRGRADIENT_TOKEN=your_airgradient_place_token_here
 ```
 
 ### Using a .env file (optional)
@@ -31,6 +32,7 @@ PURPLEAIR_API_KEY=your_purpleair_key_here
 BL_API_KEY=your_breathe_london_key_here
 AIRQO_API_KEY=your_airqo_token_here
 AIRNOW_API_KEY=your_airnow_key_here
+AIRGRADIENT_TOKEN=your_airgradient_place_token_here
 ```
 
 Then load it before using Aeolus:
@@ -73,6 +75,13 @@ All optional. Read once, when `aeolus` is imported (`AEOLUS_CACHE_DIR`: on first
 1. Visit [PurpleAir](https://www.purpleair.com/)
 2. Create an account and go to your [API Keys page](https://develop.purpleair.com/keys)
 3. Generate a read-only API key
+
+### AirGradient
+
+A token is only needed for history, which AirGradient serve for your own place's monitors only.
+
+1. Sign in at [app.airgradient.com](https://app.airgradient.com/)
+2. Open your [place settings](https://app.airgradient.com/settings/place) and create an API token
 
 ### Breathe London
 

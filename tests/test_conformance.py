@@ -399,6 +399,34 @@ class TestPurpleAir:
             run_data_conformance(data, "PURPLEAIR")
 
 
+@pytest.mark.conformance
+class TestAirGradient:
+    """Public monitors need no token; history needs one and an owned monitor."""
+
+    _LONDON = (-0.5, 51.3, 0.3, 51.7)
+
+    def test_metadata(self):
+        sites = aeolus.find_sites("AIRGRADIENT", bbox=self._LONDON)
+        assert len(sites) > 0, "Expected >0 public AirGradient monitors in London"
+        run_metadata_conformance(sites, "AIRGRADIENT")
+
+    def test_download(self):
+        if not os.environ.get("AIRGRADIENT_TOKEN"):
+            pytest.skip("AIRGRADIENT_TOKEN not set")
+        from aeolus.sources.airgradient import fetch_airgradient_metadata
+
+        owned = fetch_airgradient_metadata().query("owned")
+        if owned.empty:
+            pytest.skip("token's place has no monitors")
+        end = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        data = aeolus.download(
+            "AIRGRADIENT", [owned["site_code"].iloc[0]],
+            start_date=end - timedelta(days=2), end_date=end,
+        )
+        if not data.empty:
+            run_data_conformance(data, "AIRGRADIENT")
+
+
 # ============================================================================
 # Cross-source tests
 # ============================================================================

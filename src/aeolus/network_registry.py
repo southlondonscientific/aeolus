@@ -87,7 +87,7 @@ SOURCE_ROUTES: dict[str, tuple[str, str]] = {
     "LAQN-ERG": ("LAQN", "ERG_REST"),
     **{n: (n, n) for n in (
         "BREATHE_LONDON", "AIRQO", "AIRNOW", "EEA", "SONITUS",
-        "SENSOR_COMMUNITY", "OPENAQ", "PURPLEAIR",
+        "SENSOR_COMMUNITY", "OPENAQ", "PURPLEAIR", "AIRGRADIENT",
     )},
 }
 

@@ -22,6 +22,7 @@ The pre-0.5.0 `ratification` column is still present as a **deprecated mirror** 
 | EEA | the EIONET `Verification` code: `"1"` verified, `"2"` preliminary verified, `"3"` not verified, `"0"` Airbase (status not recorded) | `reference_full_qc` for `"1"`, `reference_provisional` for `"2"`/`"3"`, `unknown` for `"0"` |
 | PurpleAir | the channel-agreement label: `Validated`, `Single Channel (A)`/`(B)`, `Below Detection Limit`, `Channel Disagreement`, `Sensor Saturation`, `Invalid`, `Unvalidated` | `lcs_factory_only` (validated, single channel, below detection limit), `flagged` (disagreement, saturation, invalid), `unknown` (unvalidated) |
 | Breathe London | `RatificationStatus` (`P`), null where absent | `lcs_calibrated`, else `unknown` |
+| AirGradient | which manufacturer transform made the value: `corrected` (PM2.5 from `pm02_corrected`), `uncorrected` (plain sensor output), `manufacturer_conversion` (NO2 from electrode mV); null for CO2, temperature and humidity | `lcs_factory_only`; `unknown` where null |
 | AirNow | `Provisional` — the AirNow feed is never ratified; certified data is in EPA's AQS | `reference_provisional` |
 | LAQN, LMAM, Sensor.Community, Sonitus, OpenAQ, AirQo | null — these feeds publish no per-row flag | `unknown` |
 

@@ -44,6 +44,7 @@ def reset_registry():
     import importlib
 
     from aeolus.sources import (
+        airgradient,
         airnow,
         airqo,
         breathe_london,
@@ -59,6 +60,7 @@ def reset_registry():
     )
 
     for module in [
+        airgradient,
         airnow,
         airqo,
         breathe_london,

@@ -34,6 +34,7 @@ from aeolus.types import AeolusDataWarning
 # ---------------------------------------------------------------------------
 
 API_KEY_SOURCES: list[tuple[str, str]] = [
+    ("AIRGRADIENT", "AIRGRADIENT_TOKEN"),
     ("AIRNOW", "AIRNOW_API_KEY"),
     ("AIRQO", "AIRQO_API_KEY"),
     ("BREATHE_LONDON", "BL_API_KEY"),
@@ -159,6 +160,7 @@ def test_api_key_not_leaked_in_find_sites_warnings(source, env_var, _canary_api_
 
 
 @pytest.mark.parametrize("source,env_var", [
+    ("AIRGRADIENT", "AIRGRADIENT_TOKEN"),
     ("AIRNOW", "AIRNOW_API_KEY"),
     ("BREATHE_LONDON", "BL_API_KEY"),
 ])

@@ -38,6 +38,7 @@ def reset_registry_and_caches():
     sos._network_mappings.clear()
     sos._get_all_timeseries_cached.cache_clear()
     from aeolus.sources import (
+        airgradient,
         airnow,
         airqo,
         breathe_london,
@@ -52,6 +53,7 @@ def reset_registry_and_caches():
     )
 
     for module in [
+        airgradient,
         airnow,
         airqo,
         breathe_london,
