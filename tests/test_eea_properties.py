@@ -7,12 +7,14 @@ regardless of the shape or content of upstream API responses.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from aeolus.sources import eea
 from aeolus.sources.eea import (
     POLLUTANT_CODE_MAP,
     normalise_eea_data,
@@ -20,6 +22,27 @@ from aeolus.sources.eea import (
 from aeolus.types import ADAPTER_DATA_COLUMNS
 
 pytestmark = pytest.mark.property
+
+
+def _no_network():
+    raise AssertionError("EEA property tests must not download the metadata CSV")
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _offline_spo_mapping():
+    """Keep these tests offline.
+
+    ``normalise_eea_data`` maps Samplingpoints to EoI codes through
+    ``_get_spo_mapping``, which downloads EEA's metadata CSV on first use. The
+    generated Samplingpoints match no real station, so an empty mapping gives
+    the same result (the raw Samplingpoint is kept) without depending on
+    discomap.eea.europa.eu, whose outage on 2026-12-07 failed CI. Module-scoped
+    with ``patch`` rather than ``monkeypatch``: Hypothesis rejects
+    function-scoped fixtures under ``@given``.
+    """
+    with patch.object(eea, "_get_spo_mapping", return_value={}), \
+            patch.object(eea, "_fetch_metadata_csv", side_effect=_no_network):
+        yield
 
 # ---------------------------------------------------------------------------
 # Strategies for generating realistic EEA Parquet rows
