@@ -31,20 +31,41 @@ API Documentation: https://api.airgradient.com/public/docs/api/v1/
 Token: https://app.airgradient.com/settings/place
 """
 
+import json
 import os
+import warnings
 from datetime import datetime
+from functools import lru_cache
+from importlib import resources
 from logging import getLogger
 
+import pandas as pd
 import requests
 
 from .._dates import to_utc
 from ..decorators import retry_on_network_error
+from ..transforms import add_column, compose
+from ..types import AeolusDataWarning, empty_metadata_frame
 
 logger = getLogger(__name__)
 
 AIRGRADIENT_API_BASE = "https://api.airgradient.com/public/api/v1"
 TOKEN_ENV = "AIRGRADIENT_TOKEN"
 TOKEN_URL = "https://app.airgradient.com/settings/place"
+
+WORLD_CURRENT_PATH = "world/locations/measures/current"
+PLACE_CURRENT_PATH = "locations/measures/current"
+
+# Models whose /raw ``measureN`` gas channels have been identified (on SLS's
+# own units, 2026-12-07). Other Open Air Max variants may wire them differently,
+# so they get no gas measurands rather than possibly wrong ones.
+VERIFIED_GAS_MODELS = frozenset({"O-M-1PPSTON-CE"})
+
+# Which measurand each current-reading field evidences, for site metadata.
+_FIELD_MEASURANDS = {
+    "pm01": "PM1", "pm02": "PM2.5", "pm10": "PM10",
+    "rco2": "CO2", "atmp": "Temperature", "rhum": "Humidity",
+}
 
 
 # ============================================================================
@@ -111,3 +132,171 @@ def _safe_error(e: Exception) -> str:
         status = getattr(getattr(e, "response", None), "status_code", None)
         return f"{type(e).__name__}" + (f" (HTTP {status})" if status else "")
     return str(e)
+
+
+# ============================================================================
+# METADATA FETCHER
+# ============================================================================
+
+
+@lru_cache(maxsize=1)
+def _tz_country_table() -> dict[str, str]:
+    path = resources.files("aeolus") / "data" / "tz_country.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def rebuild_tz_country(zone_tab: str = "/usr/share/zoneinfo/zone.tab") -> int:
+    """Regenerate the shipped ``data/tz_country.json`` (IANA timezone -> ISO 3166).
+
+    AirGradient's public feed has a timezone per monitor but no country, so
+    ``country=`` filters through this table. It is shipped (like the SOS
+    mapping) because Windows has no zone.tab. Run from a source checkout:
+
+        >>> from aeolus.sources.airgradient import rebuild_tz_country
+        >>> rebuild_tz_country()
+
+    Also folds in the ``tzdata.zi`` link lines beside *zone_tab*, so old
+    names (Europe/Kiev, Asia/Calcutta) resolve. Returns the number of zones.
+    """
+    from pathlib import Path
+
+    tab = Path(zone_tab)
+    table: dict[str, str] = {}
+    for line in tab.read_text(encoding="utf-8").splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        code, _coords, tz = line.split("\t")[:3]
+        table[tz] = code
+    links = tab.parent / "tzdata.zi"
+    if links.exists():  # "L Target Alias"
+        for line in links.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[0] == "L" and parts[1] in table:
+                table.setdefault(parts[2], table[parts[1]])
+    out = Path(__file__).resolve().parent.parent / "data" / "tz_country.json"
+    out.write_text(json.dumps(dict(sorted(table.items())), indent=0) + "\n", encoding="utf-8")
+    _tz_country_table.cache_clear()
+    return len(table)
+
+
+def _timezone_country(tz: str | None) -> str | None:
+    """ISO 3166 alpha-2 country for an IANA timezone name, or None if unknown."""
+    if not tz:
+        return None
+    return _tz_country_table().get(tz)
+
+
+def _site_measurands(rec: dict) -> list[str]:
+    found = [m for field, m in _FIELD_MEASURANDS.items() if rec.get(field) is not None]
+    if rec.get("model") in VERIFIED_GAS_MODELS:
+        found.append("NO2")
+    return found
+
+
+def _warn(message: str) -> None:
+    logger.warning(message)
+    warnings.warn(message, AeolusDataWarning, stacklevel=3)
+
+
+def _current_records(include_private: bool) -> list[tuple[dict, bool]]:
+    """(record, owned) pairs: public world list, then the token's place (which wins)."""
+    by_id: dict[int, tuple[dict, bool]] = {}
+    try:
+        for rec in _call_airgradient_api(WORLD_CURRENT_PATH) or []:
+            by_id[rec.get("locationId")] = (rec, False)
+    except requests.RequestException as e:
+        _warn(f"Failed to fetch the AirGradient public monitor list: {_safe_error(e)}")
+
+    if include_private:
+        if _get_api_token() is None:
+            _warn(
+                f"{TOKEN_ENV} not set: listing public AirGradient monitors only; "
+                f"download() history needs a token ({TOKEN_URL})"
+            )
+        else:
+            try:
+                for rec in _call_airgradient_api(PLACE_CURRENT_PATH, auth=True) or []:
+                    by_id[rec.get("locationId")] = (rec, True)
+            except requests.RequestException as e:
+                _warn(f"Failed to fetch your AirGradient place's monitors: {_safe_error(e)}")
+    return [v for k, v in by_id.items() if k is not None]
+
+
+def fetch_airgradient_metadata(
+    bbox: tuple[float, float, float, float] | None = None,
+    country: str | None = None,
+    include_private: bool = True,
+    location_ids: list[str] | None = None,
+) -> pd.DataFrame:
+    """
+    List AirGradient monitors: every public one, plus your own place's when
+    ``AIRGRADIENT_TOKEN`` is set (those may be private).
+
+    The API has no server-side search, so the public list (~3,000 monitors,
+    ~1.6 MB) is fetched whole and filtered here.
+
+    Args:
+        bbox: ``(min_lon, min_lat, max_lon, max_lat)``.
+        country: ISO 3166 alpha-2 code (case-insensitive), derived from each
+            monitor's timezone.
+        include_private: Also list the token's own place (default True).
+        location_ids: Keep only these location ids.
+
+    Returns:
+        pd.DataFrame: ``site_code`` (location id), ``site_name``, ``latitude``,
+        ``longitude``, ``source_network``, ``measurands``, plus ``model``,
+        ``firmware``, ``timezone``, ``country_code``, ``place_id``, ``owned``,
+        ``offline``, ``last_seen``.
+
+    Example:
+        >>> sites = fetch_airgradient_metadata(bbox=(-0.5, 51.3, 0.3, 51.7))
+    """
+    pairs = _current_records(include_private)
+    if not pairs:
+        return empty_metadata_frame()
+
+    df = pd.DataFrame(
+        {
+            "site_code": [str(r["locationId"]) for r, _ in pairs],
+            "site_name": [r.get("publicLocationName") or r.get("locationName") for r, _ in pairs],
+            "latitude": [r.get("latitude") for r, _ in pairs],
+            "longitude": [r.get("longitude") for r, _ in pairs],
+            "measurands": [_site_measurands(r) for r, _ in pairs],
+            "model": [r.get("model") for r, _ in pairs],
+            "firmware": [r.get("firmwareVersion") for r, _ in pairs],
+            "timezone": [r.get("timezone") for r, _ in pairs],
+            "place_id": [r.get("placeId") for r, _ in pairs],
+            "owned": [owned for _, owned in pairs],
+            "offline": [bool(r.get("offline")) for r, _ in pairs],
+            "last_seen": [r.get("timestamp") for r, _ in pairs],
+        }
+    )
+    df = _create_metadata_normaliser()(df)
+
+    if location_ids is not None:
+        df = df[df["site_code"].isin({str(s) for s in location_ids})]
+    if bbox is not None:
+        min_lon, min_lat, max_lon, max_lat = bbox
+        df = df[
+            df["longitude"].between(min_lon, max_lon) & df["latitude"].between(min_lat, max_lat)
+        ]
+    if country is not None:
+        df = df[df["country_code"] == country.upper()]
+    return df.reset_index(drop=True)
+
+
+def _create_metadata_normaliser():
+    """Types, country and network label for AirGradient site metadata."""
+
+    def convert(df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
+        df["latitude"] = pd.to_numeric(df["latitude"], errors="coerce")
+        df["longitude"] = pd.to_numeric(df["longitude"], errors="coerce")
+        df["last_seen"] = pd.to_datetime(df["last_seen"], utc=True, errors="coerce")
+        return df
+
+    return compose(
+        convert,
+        add_column("country_code", lambda df: df["timezone"].map(_timezone_country)),
+        add_column("source_network", "AIRGRADIENT"),
+    )
