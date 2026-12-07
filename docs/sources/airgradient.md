@@ -53,6 +53,23 @@ print(sites[["site_code", "site_name", "model", "owned", "measurands"]])
 Extra columns: `model`, `firmware`, `timezone`, `country_code`, `place_id`, `owned` (in your token's place),
 `offline`, `last_seen`. The standard `country` column reads `*`, as for other global portals; use `country_code`.
 
+### Your own monitors
+
+```python
+mine = aeolus.find_sites("AIRGRADIENT", country="GB").query("owned")
+```
+
+AirGradient's place endpoint gives less than the public list:
+
+- **No timezone, so no country.** A monitor of yours that is also public takes its timezone from the public
+  list. One that isn't has `country_code` empty, and `country=` keeps it whatever country you ask for, rather
+  than dropping it.
+- **No public name.** `site_name` falls back to the location name, which is the serial number unless you
+  renamed it in the AirGradient dashboard.
+- **Coordinates only if you set a location.** A monitor with no location in the dashboard has empty
+  `latitude`/`longitude`, so `bbox=` and `near=` never find it. Use `country=` and filter on `owned`, or
+  pass its location id straight to `download`/`get_current`.
+
 ## Current readings
 
 ```python
@@ -60,6 +77,10 @@ latest = aeolus.get_current("AIRGRADIENT", sites=["89", "216915"])
 ```
 
 `date_time` is the reading's own timestamp (monitors report every few minutes), not an hour bin.
+
+Gas readings come only from AirGradient's per-monitor endpoint, so with a token `get_current` makes one
+extra call for each of your own Open Air Max units. If that call fails you still get their PM and
+meteorological readings, without NO2.
 
 ## History
 

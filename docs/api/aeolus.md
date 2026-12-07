@@ -72,7 +72,7 @@ import aeolus
 sources = aeolus.list_sources()
 print(sources)
 # Networks: AURN, SAQN, WAQN, NI, AQE, LAQN, LMAM, EEA, BREATHE_LONDON, AIRQO, AIRNOW, SENSOR_COMMUNITY, SONITUS
-# Portals: OPENAQ, PURPLEAIR
+# Portals: OPENAQ, PURPLEAIR, AIRGRADIENT
 # (Pass include_all=True to also see *-SOS near-real-time backends.)
 ```
 
