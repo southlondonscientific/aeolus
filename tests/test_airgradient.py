@@ -20,10 +20,13 @@ from aeolus.sources.airgradient import (
     _call_airgradient_api,
     _require_token,
     _safe_error,
+    _flatten_raw_records,
     _timezone_country,
+    create_airgradient_normaliser,
     fetch_airgradient_metadata,
 )
-from aeolus.types import AeolusDataWarning
+from aeolus.schema import finalise_data_frame
+from aeolus.types import AeolusDataWarning, empty_data_frame
 
 WORLD_URL = f"{AIRGRADIENT_API_BASE}/world/locations/measures/current"
 PLACE_CURRENT_URL = f"{AIRGRADIENT_API_BASE}/locations/measures/current"
@@ -242,3 +245,134 @@ class TestFetchAirGradientMetadata:
         assert _timezone_country("Europe/London") == "GB"
         assert _timezone_country(None) is None
         assert _timezone_country("Mars/Base") is None
+
+
+# ============================================================================
+# /raw records and the normaliser
+# ============================================================================
+
+
+def _raw_record(ts, pm02_corrected=None, pm02=12.0, null_pm=False, no2=14.2):
+    """One Open Air Max /raw record: gases as measureN, PM channels nested."""
+    rec = {
+        "timestamp": ts, "serialno": "588c8135a058", "model": "O-M-1PPSTON-CE",
+        "pm01": 8.0, "pm02": pm02, "pm10": 15.0, "pm003Count": 800,
+        "atmp": 9.5, "rhum": 85, "rco2": 420, "tvoc": 80.0, "tvocIndex": 100,
+        "noxIndex": 1, "wifi": -70, "batteryVoltage": 11.6, "panelVoltage": 0.0,
+        "measure0": 572.1, "measure1": 520.9, "measure2": 317.9, "measure3": 325.2,
+        "measure4": 2499.1, "measure6": no2, "measure14": no2 * 1.9125,
+        "channel1": {"pm02": 11.0}, "channel2": {"pm02": 13.0},
+    }
+    if pm02_corrected is not None:
+        rec["pm02_corrected"] = pm02_corrected
+    if null_pm:
+        for k in ("pm01", "pm02", "pm10"):
+            rec[k] = None
+        rec["channel1"] = rec["channel2"] = None
+    return rec
+
+
+@pytest.fixture
+def mock_raw_records():
+    return [
+        _raw_record("2026-12-07T14:01:00.000Z", pm02_corrected=10.0, no2=10.0),
+        _raw_record("2026-12-07T14:04:00.000Z", pm02_corrected=14.0, no2=20.0),
+        _raw_record("2026-12-07T14:58:00.000Z", pm02=21.0, no2=30.0),
+        _raw_record("2026-12-07T15:02:00.000Z", null_pm=True, no2=40.0),
+    ]
+
+
+def _rows(df, measurand):
+    return df[df["measurand"] == measurand].sort_values("date_time").reset_index(drop=True)
+
+
+class TestAirGradientNormaliser:
+    def test_flatten_maps_gas_fields_for_verified_model(self, mock_raw_records):
+        wide = _flatten_raw_records(mock_raw_records, "216915", "O-M-1PPSTON-CE")
+
+        assert {"no2", "o3WorkingElectrode", "no2_ugm3", "pm02_ch1", "pm02_ch2"} <= set(wide.columns)
+        assert "measure6" not in wide.columns
+        assert set(wide["site_code"]) == {"216915"}
+        assert str(wide["timestamp"].dt.tz) == "UTC"
+
+    def test_flatten_leaves_measureN_for_unverified_model(self, mock_raw_records):
+        wide = _flatten_raw_records(mock_raw_records, "1", "O-M-OTHER")
+
+        assert "measure6" in wide.columns
+        assert "no2" not in wide.columns
+
+    def test_hourly_bins_are_interval_start(self, mock_raw_records):
+        wide = _flatten_raw_records(mock_raw_records, "216915", "O-M-1PPSTON-CE")
+        out = create_airgradient_normaliser()(wide)
+
+        times = list(_rows(out, "NO2")["date_time"])
+        assert times == [
+            pd.Timestamp("2026-12-07 14:00", tz="UTC"),
+            pd.Timestamp("2026-12-07 15:00", tz="UTC"),
+        ]
+        assert list(_rows(out, "PM2.5")["date_time"]) == [pd.Timestamp("2026-12-07 14:00", tz="UTC")]
+
+    def test_hourly_mean_value(self, mock_raw_records):
+        wide = _flatten_raw_records(mock_raw_records, "216915", "O-M-1PPSTON-CE")
+        out = create_airgradient_normaliser()(wide)
+
+        assert list(_rows(out, "NO2")["value"]) == pytest.approx([20.0, 40.0])
+        pm25 = _rows(out, "PM2.5")
+        # An hour with corrected values averages only those: (10 + 14) / 2
+        assert pm25.loc[0, "value"] == pytest.approx(12.0)
+        assert pm25.loc[0, "qa_code"] == "corrected"
+
+    def test_hour_with_no_corrected_value_is_uncorrected(self):
+        recs = [_raw_record("2026-12-07T16:10:00.000Z", pm02=5.0),
+                _raw_record("2026-12-07T16:20:00.000Z", pm02=7.0)]
+        out = create_airgradient_normaliser()(_flatten_raw_records(recs, "1", "O-1PST"))
+
+        pm25 = _rows(out, "PM2.5")
+        assert pm25.loc[0, "value"] == pytest.approx(6.0)
+        assert pm25.loc[0, "qa_code"] == "uncorrected"
+
+    def test_pm25_falls_back_to_uncorrected(self, mock_raw_records):
+        wide = _flatten_raw_records(mock_raw_records, "216915", "O-M-1PPSTON-CE")
+        out = create_airgradient_normaliser("raw")(wide)
+
+        pm25 = _rows(out, "PM2.5").set_index("date_time")
+        assert pm25.loc[pd.Timestamp("2026-12-07 14:01", tz="UTC"), "qa_code"] == "corrected"
+        late = pm25.loc[pd.Timestamp("2026-12-07 14:58", tz="UTC")]
+        assert late["qa_code"] == "uncorrected"
+        assert late["value"] == pytest.approx(21.0)
+
+    def test_all_null_record_yields_no_pm_rows(self, mock_raw_records):
+        wide = _flatten_raw_records(mock_raw_records, "216915", "O-M-1PPSTON-CE")
+        out = create_airgradient_normaliser("raw")(wide)
+
+        at_1502 = out[out["date_time"] == pd.Timestamp("2026-12-07 15:02", tz="UTC")]
+        assert not at_1502["measurand"].isin(["PM1", "PM2.5", "PM10"]).any()
+        assert at_1502["value"].notna().all()
+
+    def test_units_and_no_o3(self, mock_raw_records):
+        wide = _flatten_raw_records(mock_raw_records, "216915", "O-M-1PPSTON-CE")
+        out = create_airgradient_normaliser()(wide)
+
+        assert set(out["units"]) <= {"ug/m3", "ppb", "ppm", "C", "%"}
+        assert "O3" not in set(out["measurand"])
+        assert set(_rows(out, "NO2")["units"]) == {"ppb"}
+        assert set(_rows(out, "NO2")["qa_code"]) == {"manufacturer_conversion"}
+        assert set(_rows(out, "CO2")["units"]) == {"ppm"}
+
+    def test_unknown_resolution_rejected(self):
+        with pytest.raises(ValueError, match="resolution"):
+            create_airgradient_normaliser("daily")
+
+    def test_empty_input_returns_conformant_empty(self):
+        out = create_airgradient_normaliser()(pd.DataFrame(columns=["site_code", "timestamp"]))
+
+        assert out.empty
+        assert list(out.columns) == list(empty_data_frame(qa=True).columns)
+
+    def test_finalised_qa_tier(self, mock_raw_records):
+        wide = _flatten_raw_records(mock_raw_records, "216915", "O-M-1PPSTON-CE")
+        public = finalise_data_frame(create_airgradient_normaliser()(wide), "AIRGRADIENT")
+
+        assert set(_rows(public, "PM2.5")["qa_tier"]) == {"lcs_factory_only"}
+        assert set(_rows(public, "Temperature")["qa_tier"]) == {"unknown"}
+        assert set(public["network"]) == {"AIRGRADIENT"}

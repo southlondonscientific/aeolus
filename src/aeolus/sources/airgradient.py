@@ -34,7 +34,7 @@ Token: https://app.airgradient.com/settings/place
 import json
 import os
 import warnings
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache
 from importlib import resources
 from logging import getLogger
@@ -44,8 +44,9 @@ import requests
 
 from .._dates import to_utc
 from ..decorators import retry_on_network_error
-from ..transforms import add_column, compose
-from ..types import AeolusDataWarning, empty_metadata_frame
+from ..schema import legacy_mirror
+from ..transforms import add_column, compose, select_columns
+from ..types import AeolusDataWarning, empty_data_frame, empty_metadata_frame
 
 logger = getLogger(__name__)
 
@@ -60,6 +61,31 @@ PLACE_CURRENT_PATH = "locations/measures/current"
 # own units, 2026-12-07). Other Open Air Max variants may wire them differently,
 # so they get no gas measurands rather than possibly wrong ones.
 VERIFIED_GAS_MODELS = frozenset({"O-M-1PPSTON-CE"})
+
+# /raw returns the Open Air Max electrochemical channels as generic measureN
+# fields; /current names them. Identified on O-M-1PPSTON-CE units, 2026-12-07.
+OPEN_AIR_MAX_FIELD_MAP = {
+    "measure0": "o3WorkingElectrode",    # mV
+    "measure1": "o3AuxiliaryElectrode",  # mV
+    "measure2": "no2WorkingElectrode",   # mV
+    "measure3": "no2AuxiliaryElectrode",  # mV
+    "measure4": "afeTemp_mV",            # raw mV, not degC
+    "measure6": "no2",                   # ppb, AirGradient's conversion
+    "measure14": "no2_ugm3",             # ug/m3, AirGradient's conversion (not emitted)
+}
+
+# Normalised measurands: (wide column, measurand, units, qa_code). PM2.5 is
+# built separately from pm02_corrected, falling back to pm02.
+_MELT = [
+    ("pm01", "PM1", "ug/m3", "uncorrected"),
+    ("pm10", "PM10", "ug/m3", "uncorrected"),
+    ("no2", "NO2", "ppb", "manufacturer_conversion"),
+    ("rco2", "CO2", "ppm", None),
+    ("atmp", "Temperature", "C", None),
+    ("rhum", "Humidity", "%", None),
+]
+
+RESOLUTIONS = ("hourly", "raw")
 
 # Which measurand each current-reading field evidences, for site metadata.
 _FIELD_MEASURANDS = {
@@ -300,3 +326,122 @@ def _create_metadata_normaliser():
         add_column("country_code", lambda df: df["timezone"].map(_timezone_country)),
         add_column("source_network", "AIRGRADIENT"),
     )
+
+
+# ============================================================================
+# SCHEMA NORMALISATION
+# ============================================================================
+
+
+def _flatten_raw_records(records: list[dict], site_code: str, model: str | None) -> pd.DataFrame:
+    """
+    Wide frame from /raw (or /current) records for one location.
+
+    Nested ``channel1``/``channel2`` PM become ``pm02_ch1``/``pm02_ch2``; the
+    Open Air Max ``measureN`` gas fields are renamed only for models in
+    ``VERIFIED_GAS_MODELS`` (others keep ``measureN``, unmapped).
+    """
+    if not records:
+        return pd.DataFrame(columns=["site_code", "timestamp"])
+    rows = []
+    for rec in records:
+        row = {k: v for k, v in rec.items() if k not in ("channel1", "channel2")}
+        for n in (1, 2):
+            row[f"pm02_ch{n}"] = (rec.get(f"channel{n}") or {}).get("pm02")
+        rows.append(row)
+    df = pd.DataFrame(rows)
+    if model in VERIFIED_GAS_MODELS:
+        df = df.rename(columns=OPEN_AIR_MAX_FIELD_MAP)
+    df["site_code"] = str(site_code)
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+    return df
+
+
+def _melt(df: pd.DataFrame) -> pd.DataFrame:
+    """Wide records -> long rows with value, units and qa_code; nulls dropped."""
+    parts = []
+    def numeric(column: str) -> pd.Series:
+        if column not in df.columns:
+            return pd.Series(float("nan"), index=df.index)
+        return pd.to_numeric(df[column], errors="coerce")
+
+    if "pm02_corrected" in df.columns or "pm02" in df.columns:
+        corrected, plain = numeric("pm02_corrected"), numeric("pm02")
+        parts.append(pd.DataFrame({
+            "site_code": df["site_code"], "timestamp": df["timestamp"],
+            "measurand": "PM2.5", "units": "ug/m3",
+            "value": corrected.fillna(plain),
+            "qa_code": corrected.notna().map({True: "corrected", False: "uncorrected"}),
+        }))
+    for column, measurand, units, qa in _MELT:
+        if column not in df.columns:
+            continue
+        parts.append(pd.DataFrame({
+            "site_code": df["site_code"], "timestamp": df["timestamp"],
+            "measurand": measurand, "units": units,
+            "value": numeric(column),
+            "qa_code": qa,
+        }))
+    if not parts:
+        return pd.DataFrame()
+    long = pd.concat(parts, ignore_index=True)
+    long = long[long["value"].notna() & long["timestamp"].notna()]
+    long["qa_code"] = long["qa_code"].astype(object).where(long["qa_code"].notna(), None)
+    return long.reset_index(drop=True)
+
+
+def _hourly(long: pd.DataFrame) -> pd.DataFrame:
+    """Mean per interval-start hour. An hour with any corrected PM2.5 uses only those."""
+    long = long.assign(date_time=long["timestamp"].dt.floor("h"))
+    keys = ["site_code", "measurand", "units", "date_time"]
+    is_corrected = long["qa_code"].eq("corrected")
+    has_corrected = is_corrected.groupby([long[k] for k in keys]).transform("any")
+    long = long[~((long["measurand"] == "PM2.5") & has_corrected & ~is_corrected)]
+    out = long.groupby(keys, as_index=False).agg(
+        value=("value", "mean"), qa_code=("qa_code", "first")
+    )
+    out["qa_code"] = out["qa_code"].astype(object).where(out["qa_code"].notna(), None)
+    return out
+
+
+def create_airgradient_normaliser(resolution: str = "hourly"):
+    """
+    Normaliser from the wide records of ``_flatten_raw_records`` to the adapter
+    schema (plus ``qa_code``).
+
+    Args:
+        resolution: ``"hourly"`` (default) means each hour into an interval-start
+            bin; ``"raw"`` keeps one row per ~3-minute record.
+
+    Emitted: PM2.5 (``pm02_corrected``, else ``pm02``), PM1, PM10, NO2 (ppb,
+    verified gas models only), CO2, Temperature, Humidity. O3 is not emitted
+    (no factory calibration yet); TVOC/NOx indices, counts and voltages stay
+    in ``raw=True`` output.
+    """
+    if resolution not in RESOLUTIONS:
+        raise ValueError(f"resolution must be one of {RESOLUTIONS}, not {resolution!r}")
+
+    pipeline = compose(
+        add_column("ratification", lambda df: legacy_mirror("AIRGRADIENT", df["qa_code"])),
+        add_column("source_network", "AIRGRADIENT"),
+        add_column("created_at", lambda df: datetime.now(timezone.utc)),
+        select_columns(
+            "site_code", "date_time", "measurand", "value", "units",
+            "source_network", "ratification", "created_at", "qa_code",
+            require_all=True,
+        ),
+    )
+
+    def normalise(df: pd.DataFrame) -> pd.DataFrame:
+        if df.empty:
+            return empty_data_frame(qa=True)
+        long = _melt(df)
+        if long.empty:
+            return empty_data_frame(qa=True)
+        if resolution == "hourly":
+            long = _hourly(long)
+        else:
+            long = long.rename(columns={"timestamp": "date_time"})
+        return pipeline(long.reset_index(drop=True))
+
+    return normalise
