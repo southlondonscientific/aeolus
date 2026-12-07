@@ -25,8 +25,11 @@ from aeolus.sources.airgradient import (
     _timezone_country,
     create_airgradient_normaliser,
     fetch_airgradient_data,
+    fetch_airgradient_latest,
     fetch_airgradient_metadata,
 )
+import aeolus
+from aeolus.registry import get_source
 from aeolus.schema import finalise_data_frame
 from aeolus.types import AeolusDataWarning, empty_data_frame
 
@@ -514,3 +517,112 @@ class TestFetchAirGradientData:
         assert out.empty
         assert caught
         assert all("canary-XYZ" not in str(w.message) for w in caught)
+
+
+# ============================================================================
+# Current readings
+# ============================================================================
+
+
+class TestFetchAirGradientLatest:
+    @responses.activate
+    def test_public_sites_without_token(self, mock_world_response):
+        responses.add(responses.GET, WORLD_URL, json=mock_world_response)
+
+        out = fetch_airgradient_latest(["89", "1001"])
+
+        pm25 = _rows(out, "PM2.5")
+        assert set(pm25["site_code"]) == {"89", "1001"}
+        assert set(pm25["date_time"]) == {pd.Timestamp("2026-12-07T14:43:24", tz="UTC")}
+        assert len(responses.calls) == 1
+
+    @responses.activate
+    def test_owned_gas_site_includes_no2_from_place(self, owned_place):
+        out = fetch_airgradient_latest(["216915"])
+
+        no2 = _rows(out, "NO2")
+        assert list(no2["value"]) == pytest.approx([14.2])
+        assert set(no2["units"]) == {"ppb"}
+
+    @responses.activate
+    def test_private_site_without_token_warns(self, mock_world_response):
+        responses.add(responses.GET, WORLD_URL, json=mock_world_response)
+
+        with pytest.warns(AeolusDataWarning, match=r"216916.*AIRGRADIENT_TOKEN"):
+            out = fetch_airgradient_latest(["89", "216916"])
+
+        assert set(out["site_code"]) == {"89"}
+
+    @responses.activate
+    def test_unverified_model_named_no2_not_emitted(self, monkeypatch):
+        monkeypatch.setenv("AIRGRADIENT_TOKEN", "test_token_123")
+        other = _world_record(7, "X7", 51.4, -0.1, "Europe/London", "O-M-OTHER", no2=99.0)
+        responses.add(responses.GET, WORLD_URL, json=[])
+        responses.add(responses.GET, PLACE_CURRENT_URL, json=[other])
+
+        out = fetch_airgradient_latest(["7"])
+
+        assert "NO2" not in set(out["measurand"])
+        assert "PM2.5" in set(out["measurand"])
+
+
+# ============================================================================
+# Registration and the public API
+# ============================================================================
+
+
+class TestRegistration:
+    def test_registered_spec(self):
+        spec = get_source("AIRGRADIENT")
+        assert spec["type"] == "portal"
+        assert spec["requires_api_key"] is True
+        # By name: other test modules reload source modules, minting new objects
+        assert spec["fetch_latest"].__name__ == fetch_airgradient_latest.__name__
+        assert spec["fetch_data"].__name__ == fetch_airgradient_data.__name__
+        assert spec["fetch_metadata"].__name__ == fetch_airgradient_metadata.__name__
+        assert spec["status"] == "experimental"
+
+    def test_find_sites_requires_filter(self):
+        with pytest.warns(AeolusDataWarning, match="requires search filters"):
+            sites = aeolus.find_sites("AIRGRADIENT")
+
+        assert sites.empty
+
+    @responses.activate
+    def test_find_sites_near(self, mock_world_response):
+        responses.add(responses.GET, WORLD_URL, json=mock_world_response)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            sites = aeolus.find_sites("AIRGRADIENT", near=(51.47, -0.07), radius_km=20)
+
+        assert set(sites["site_code"]) == {"1001", "216915"}
+        assert "distance_km" in sites.columns
+        assert set(sites["network"]) == {"AIRGRADIENT"}
+
+    @responses.activate
+    def test_get_current_routes_to_fetch_latest(self, mock_world_response):
+        responses.add(responses.GET, WORLD_URL, json=mock_world_response)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            out = aeolus.get_current("AIRGRADIENT", sites=["89"])
+
+        assert set(out["network"]) == {"AIRGRADIENT"}
+        assert "qa_tier" in out.columns
+        assert not out.empty
+
+    @responses.activate
+    def test_download_round_trip(self, owned_place):
+        responses.add(responses.GET, _raw_url(216915), json=[_raw_record("2026-12-02T10:00:00.000Z")])
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            out = aeolus.download(
+                "AIRGRADIENT", ["216915"],
+                start_date=datetime(2026, 12, 2), end_date=datetime(2026, 12, 3),
+            )
+
+        assert set(out["backend"]) == {"AIRGRADIENT"}
+        assert set(out["network"]) == {"AIRGRADIENT"}
+        assert "NO2" in set(out["measurand"])

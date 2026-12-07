@@ -27,6 +27,7 @@ Available sources are registered automatically when this package is imported.
 # Import source modules to trigger their registration
 # As we add more sources, import them here
 from . import (
+    airgradient,  # noqa: F401
     airnow,  # noqa: F401
     airqo,  # noqa: F401
     breathe_london,  # noqa: F401
@@ -51,6 +52,7 @@ except ImportError:
     pass
 
 __all__ = [
+    "airgradient",
     "airnow",
     "airqo",
     "breathe_london",

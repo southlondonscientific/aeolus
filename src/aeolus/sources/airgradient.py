@@ -44,6 +44,7 @@ import requests
 
 from .._dates import to_utc
 from ..decorators import retry_on_network_error
+from ..registry import register_source
 from ..schema import legacy_mirror
 from ..transforms import add_column, compose, select_columns
 from ..types import AeolusDataWarning, empty_data_frame, empty_metadata_frame
@@ -365,6 +366,8 @@ def _flatten_raw_records(records: list[dict], site_code: str, model: str | None)
     df = pd.DataFrame(rows)
     if model in VERIFIED_GAS_MODELS:
         df = df.rename(columns=OPEN_AIR_MAX_FIELD_MAP)
+    else:  # /current names gas fields outright; unverified models emit none
+        df = df.drop(columns=["no2"], errors="ignore")
     df["site_code"] = str(site_code)
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
     return df
@@ -582,3 +585,61 @@ def fetch_airgradient_data(
         .reset_index(drop=True)
     )
     return wide if raw else normaliser(wide)
+
+
+# ============================================================================
+# CURRENT READINGS
+# ============================================================================
+
+
+def fetch_airgradient_latest(sites: list[str]) -> pd.DataFrame:
+    """
+    Latest reading for each site: any public monitor without a token, and
+    your own place's monitors (including private ones, and with NO2 for the
+    verified Open Air Max model) when ``AIRGRADIENT_TOKEN`` is set.
+
+    One call for the public list, plus one for the place when a token is set.
+    ``date_time`` is the reading's own timestamp, not an hour bin.
+    """
+    has_token = _get_api_token() is not None
+    pairs, _ = _current_records_with_status(include_private=has_token)
+    by_id = {str(r["locationId"]): r for r, _owned in pairs}
+
+    wanted = [str(s) for s in sites]
+    missing = [s for s in wanted if s not in by_id]
+    if missing:
+        hint = "" if has_token else f"; private monitors need {TOKEN_ENV}"
+        _warn(f"No current AirGradient reading for site(s) {', '.join(missing)}{hint}")
+
+    frames = [
+        _flatten_raw_records([by_id[s]], s, by_id[s].get("model"))
+        for s in wanted if s in by_id
+    ]
+    if not frames:
+        return empty_data_frame(qa=True)
+    return create_airgradient_normaliser("raw")(pd.concat(frames, ignore_index=True))
+
+
+# ============================================================================
+# SOURCE REGISTRATION
+# ============================================================================
+
+register_source(
+    "AIRGRADIENT",
+    {
+        "type": "portal",
+        "name": "AirGradient",
+        "fetch_metadata": fetch_airgradient_metadata,
+        "fetch_data": fetch_airgradient_data,
+        "normalise": create_airgradient_normaliser(),
+        "fetch_latest": fetch_airgradient_latest,
+        "requires_api_key": True,
+        "bbox_aware": True,
+        "default_measurands": ["PM1", "PM2.5", "PM10"],
+        "status": "experimental",
+        "status_note": (
+            "History needs AIRGRADIENT_TOKEN and covers your own place only; "
+            "gas fields verified for O-M-1PPSTON-CE only."
+        ),
+    },
+)

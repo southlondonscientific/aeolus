@@ -117,6 +117,7 @@ class TestPackageCompleteness:
     def test_all_source_modules_importable(self):
         """All source modules should import without error."""
         from aeolus.sources import (
+            airgradient,
             airnow,
             airqo,
             breathe_london,
